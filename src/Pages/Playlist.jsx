@@ -1,3 +1,7 @@
+import SongArtwork from "../components/SongArtwork";
+import { useBackHandler } from "../services/backNavigation";
+import { useProgressiveList } from "../services/useProgressiveList";
+
 import React, {
   useEffect,
   useLayoutEffect,
@@ -13,29 +17,30 @@ import gsap from "gsap";
 const STORAGE_KEY = "music-player:playlists";
 const LIKED_ID = "__liked__";
 
-// Same background as Home / MusicPlayer
+// Same background as Home / MusicPlayer.
+// "scroll" instead of "fixed": identical look here, but far cheaper while the sheet slides.
 const appBackgroundStyle = {
-  backgroundImage: "url('/Bg.png')",
+  backgroundImage: "url('/Bg.webp')",
   backgroundSize: "cover",
   backgroundPosition: "center",
-  backgroundAttachment: "fixed",
+  backgroundAttachment: "scroll",
   backgroundColor: "#000",
 };
 
-// Fallback covers for playlists without a custom image
-const coverGradients = [
-  "from-orange-500 to-rose-600",
-  "from-violet-500 to-indigo-700",
-  "from-emerald-500 to-teal-700",
-  "from-sky-500 to-blue-700",
-  "from-fuchsia-500 to-pink-700",
-  "from-amber-400 to-orange-700",
+// Soft colour glows behind the glass default covers
+const glowTints = [
+  "bg-orange-400/45",
+  "bg-violet-400/45",
+  "bg-emerald-400/45",
+  "bg-sky-400/45",
+  "bg-fuchsia-400/45",
+  "bg-amber-300/45",
 ];
 
-const gradientFor = (id = "") => {
+const glowFor = (id = "") => {
   let sum = 0;
   for (let i = 0; i < id.length; i++) sum += id.charCodeAt(i);
-  return coverGradients[sum % coverGradients.length];
+  return glowTints[sum % glowTints.length];
 };
 
 const loadPlaylists = () => {
@@ -157,12 +162,40 @@ function Icon({ name, size = 20, className = "" }) {
 // ---------------------------------------------------------
 // Small reusable pieces
 // ---------------------------------------------------------
+
+// Glassmorphism default cover: frosted pane, glossy highlight, soft colour glow
+const GlassCover = ({
+  glow = "bg-sky-400/45",
+  icon = "music",
+  iconSize = 30,
+  filled = false,
+}) => (
+  <div className="relative flex h-full w-full items-center justify-center overflow-hidden bg-white/10 shadow-[inset_0_1px_0_rgba(255,255,255,0.5),inset_0_0_0_1px_rgba(255,255,255,0.2)]">
+    <span
+      className={`absolute -left-[18%] -top-[18%] h-[65%] w-[65%] rounded-full blur-2xl ${glow}`}
+    />
+    <span className="absolute -bottom-[22%] -right-[18%] h-[60%] w-[60%] rounded-full bg-white/25 blur-2xl" />
+    <span className="absolute inset-0 bg-gradient-to-br from-white/35 via-white/5 to-transparent" />
+    <span className="absolute inset-x-0 top-0 h-1/2 bg-gradient-to-b from-white/15 to-transparent" />
+    <Icon
+      name={icon}
+      size={iconSize}
+      className={`relative text-white drop-shadow-[0_2px_10px_rgba(0,0,0,0.35)] ${
+        filled ? "fill-current" : ""
+      }`}
+    />
+  </div>
+);
+
 const PlaylistCover = ({ playlist, iconSize = 30 }) => {
   if (playlist.id === LIKED_ID) {
     return (
-      <div className="flex h-full w-full items-center justify-center bg-gradient-to-br from-fuchsia-600 via-purple-700 to-indigo-800">
-        <Icon name="heart" size={iconSize} className="fill-current text-white" />
-      </div>
+      <GlassCover
+        glow="bg-pink-500/60"
+        icon="heart"
+        iconSize={iconSize}
+        filled
+      />
     );
   }
 
@@ -177,15 +210,7 @@ const PlaylistCover = ({ playlist, iconSize = 30 }) => {
     );
   }
 
-  return (
-    <div
-      className={`flex h-full w-full items-center justify-center bg-gradient-to-br ${gradientFor(
-        playlist.id
-      )}`}
-    >
-      <Icon name="music" size={iconSize} className="text-white/80" />
-    </div>
-  );
+  return <GlassCover glow={glowFor(playlist.id)} iconSize={iconSize} />;
 };
 
 const SongRow = ({
@@ -201,12 +226,12 @@ const SongRow = ({
   <div
     onClick={onClick}
     onDoubleClick={onDoubleClick}
-    className={`flex cursor-pointer items-center gap-3 rounded-2xl border px-3 py-3 backdrop-blur-md transition-all duration-200 ${
+    className={`flex cursor-pointer items-center gap-3 rounded-2xl border px-3 py-3 transition-colors duration-200 ${
       selected
         ? "border-white/30 bg-white/20"
         : isCurrent
           ? "border-white/25 bg-white/15"
-          : "border-transparent bg-black/25 hover:border-white/10 hover:bg-white/10"
+          : "border-transparent bg-black/30 hover:border-white/10 hover:bg-white/10"
     }`}
   >
     {selecting && (
@@ -222,14 +247,9 @@ const SongRow = ({
     )}
 
     <div className="relative h-11 w-11 shrink-0 overflow-hidden rounded-xl border border-white/15 bg-black/40">
-      <img
-        src={song.cover}
-        alt=""
-        draggable={false}
-        className="h-full w-full object-cover"
-      />
+      <SongArtwork song={song} alt="" className="h-full w-full object-cover" />
       {isCurrent && isPlaying && (
-        <div className="absolute inset-0 flex items-center justify-center gap-1 bg-black/50 backdrop-blur-sm">
+        <div className="absolute inset-0 flex items-center justify-center gap-1 bg-black/50">
           <span className="h-3 w-1 animate-pulse rounded-full bg-white" />
           <span className="h-5 w-1 animate-pulse rounded-full bg-white" />
           <span className="h-3 w-1 animate-pulse rounded-full bg-white" />
@@ -276,24 +296,32 @@ const Playlist = ({
 
   const sheetRef = useRef(null);
   const fileRef = useRef(null);
+  const tweenRef = useRef(null);
+  const closingRef = useRef(false);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
-  // ---- slide up from the bottom ----
+  // ---- slide up from the bottom (closing plays this exact animation in reverse) ----
   useLayoutEffect(() => {
     const tween = gsap.fromTo(
       sheetRef.current,
       { yPercent: 100 },
-      { yPercent: 0, duration: 0.65, ease: "power4.out" }
+      {
+        yPercent: 0,
+        duration: 0.6,
+        ease: "power3.out",
+        force3D: true,
+        onReverseComplete: () => onCloseRef.current(),
+      },
     );
+    tweenRef.current = tween;
     return () => tween.kill();
   }, []);
 
   const close = () => {
-    gsap.to(sheetRef.current, {
-      yPercent: 100,
-      duration: 0.45,
-      ease: "power4.in",
-      onComplete: onClose,
-    });
+    if (closingRef.current) return;
+    closingRef.current = true;
+    tweenRef.current?.timeScale(1.1).reverse();
   };
 
   // ---- persist playlists ----
@@ -325,6 +353,12 @@ const Playlist = ({
   const activeSongs = active
     ? active.songIds.map((id) => songById.get(id)).filter(Boolean)
     : [];
+
+  // Mount long track lists in chunks so opening a playlist stays instant
+  const { limit, sentinelRef } = useProgressiveList(
+    activeSongs.length,
+    activeId || "grid",
+  );
 
   const availableToAdd =
     active && !active.special
@@ -398,8 +432,8 @@ const Playlist = ({
     } else {
       setPlaylists((prev) =>
         prev.map((p) =>
-          p.id === editor.id ? { ...p, name, cover: editor.cover } : p
-        )
+          p.id === editor.id ? { ...p, name, cover: editor.cover } : p,
+        ),
       );
       setEditor(null);
     }
@@ -416,7 +450,7 @@ const Playlist = ({
   // ---- add / remove songs ----
   const toggleIn = (setter, id) =>
     setter((prev) =>
-      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
     );
 
   const confirmAdd = () => {
@@ -424,9 +458,15 @@ const Playlist = ({
     setPlaylists((prev) =>
       prev.map((p) =>
         p.id === active.id
-          ? { ...p, songIds: [...p.songIds, ...addSel.filter((id) => !p.songIds.includes(id))] }
-          : p
-      )
+          ? {
+              ...p,
+              songIds: [
+                ...p.songIds,
+                ...addSel.filter((id) => !p.songIds.includes(id)),
+              ],
+            }
+          : p,
+      ),
     );
     setAddOpen(false);
     setAddSel([]);
@@ -438,21 +478,39 @@ const Playlist = ({
       prev.map((p) =>
         p.id === active.id
           ? { ...p, songIds: p.songIds.filter((id) => !removeSel.includes(id)) }
-          : p
-      )
+          : p,
+      ),
     );
     setRemoveMode(false);
     setRemoveSel([]);
   };
 
+  // Android Back: close the innermost thing first, then slide the sheet away.
+  useBackHandler(() => {
+    if (editor) { setEditor(null); return true; }
+    if (addOpen) { setAddOpen(false); return true; }
+    if (menuOpen) { setMenuOpen(false); return true; }
+    if (removeMode) { setRemoveMode(false); setRemoveSel([]); return true; }
+    if (active) { goBack(); return true; }
+    close();
+    return true;
+  });
+
   // ---- playback shortcuts ----
   const playFirst = () => {
-    if (activeSongs.length) onPlaySong(activeSongs[0]);
+    if (activeSongs.length)
+      onPlaySong(activeSongs[0], active.id, active.name, activeSongs, false);
   };
 
   const playRandom = () => {
     if (!activeSongs.length) return;
-    onPlaySong(activeSongs[Math.floor(Math.random() * activeSongs.length)]);
+    onPlaySong(
+      activeSongs[Math.floor(Math.random() * activeSongs.length)],
+      active.id,
+      active.name,
+      activeSongs,
+      true,
+    );
   };
 
   // ---------------------------------------------------------
@@ -461,11 +519,11 @@ const Playlist = ({
   return (
     <div
       ref={sheetRef}
-      className="fixed inset-0 z-40 overflow-hidden rounded-t-[32px] text-white shadow-[0_-20px_60px_rgba(0,0,0,0.6)]"
       style={appBackgroundStyle}
+      className="fixed inset-0 z-40 overflow-hidden rounded-t-[32px] text-white shadow-[0_-10px_30px_rgba(0,0,0,0.5)] will-change-transform"
     >
-      {/* Glass layers (same look as the music player) */}
-      <div className="pointer-events-none absolute inset-0 bg-black/40 backdrop-blur-[14px]" />
+      {/* Dark glass layers (no live blur: much smoother while sliding) */}
+      <div className="pointer-events-none absolute inset-0 bg-black/50" />
       <div className="pointer-events-none absolute inset-0 bg-gradient-to-b from-black/30 via-black/10 to-black/60" />
       <div className="pointer-events-none absolute inset-0 rounded-t-[32px] shadow-[inset_0_1px_0_rgba(255,255,255,0.15)]" />
 
@@ -504,7 +562,7 @@ const Playlist = ({
                       className="fixed inset-0 z-20 cursor-default"
                       onClick={() => setMenuOpen(false)}
                     />
-                    <div className="absolute right-0 top-12 z-30 w-48 overflow-hidden rounded-2xl border border-white/20 bg-black/70 py-1 shadow-2xl backdrop-blur-xl">
+                    <div className="absolute right-0 top-12 z-30 w-48 overflow-hidden rounded-2xl border border-white/20 bg-black/80 py-1 shadow-2xl">
                       {[
                         {
                           label: "Add songs",
@@ -525,7 +583,11 @@ const Playlist = ({
                             setRemoveMode(true);
                           },
                         },
-                        { label: "Edit name & image", icon: "edit", onClick: openEdit },
+                        {
+                          label: "Edit name & image",
+                          icon: "edit",
+                          onClick: openEdit,
+                        },
                         {
                           label: "Delete playlist",
                           icon: "trash",
@@ -558,14 +620,14 @@ const Playlist = ({
                     setRemoveMode(false);
                     setRemoveSel([]);
                   }}
-                  className="h-10 rounded-full border border-white/20 bg-white/5 px-4 text-xs text-white/90 backdrop-blur-md transition hover:bg-white/10"
+                  className="h-10 rounded-full border border-white/20 bg-white/5 px-4 text-xs text-white/90 transition hover:bg-white/10"
                 >
                   Cancel
                 </button>
                 <button
                   onClick={confirmRemove}
                   disabled={removeSel.length === 0}
-                  className="flex h-10 items-center gap-1.5 rounded-full border border-red-400/60 bg-red-950/40 px-4 text-xs text-red-300 backdrop-blur-md transition disabled:opacity-40"
+                  className="flex h-10 items-center gap-1.5 rounded-full border border-red-400/60 bg-red-950/40 px-4 text-xs text-red-300 transition disabled:opacity-40"
                 >
                   <Icon name="trash" size={15} />
                   Remove{removeSel.length ? ` (${removeSel.length})` : ""}
@@ -585,7 +647,8 @@ const Playlist = ({
                   Playlists
                 </h1>
                 <p className="mt-2 text-sm text-white/70">
-                  {playlists.length} {playlists.length === 1 ? "playlist" : "playlists"}
+                  {playlists.length}{" "}
+                  {playlists.length === 1 ? "playlist" : "playlists"}
                 </p>
               </div>
 
@@ -598,7 +661,9 @@ const Playlist = ({
                   <div className="aspect-square overflow-hidden rounded-2xl border border-white/10 shadow-lg transition duration-300 group-hover:scale-[1.03] group-active:scale-95">
                     <PlaylistCover playlist={likedFolder} iconSize={34} />
                   </div>
-                  <p className="mt-2 truncate text-[13px] font-medium">Liked Songs</p>
+                  <p className="mt-2 truncate text-[13px] font-medium">
+                    Liked Songs
+                  </p>
                   <p className="truncate text-[11px] text-white/55">
                     {countLabel(likedSongs.length)}
                   </p>
@@ -613,7 +678,9 @@ const Playlist = ({
                     <div className="aspect-square overflow-hidden rounded-2xl border border-white/10 shadow-lg transition duration-300 group-hover:scale-[1.03] group-active:scale-95">
                       <PlaylistCover playlist={p} iconSize={34} />
                     </div>
-                    <p className="mt-2 truncate text-[13px] font-medium">{p.name}</p>
+                    <p className="mt-2 truncate text-[13px] font-medium">
+                      {p.name}
+                    </p>
                     <p className="truncate text-[11px] text-white/55">
                       {countLabel(countFor(p))}
                     </p>
@@ -622,11 +689,15 @@ const Playlist = ({
 
                 {/* New playlist */}
                 <button onClick={openCreate} className="group text-left">
-                  <div className="flex aspect-square items-center justify-center rounded-2xl border border-dashed border-white/30 bg-white/5 text-white/80 backdrop-blur-md transition duration-300 group-hover:scale-[1.03] group-hover:bg-white/10 group-active:scale-95">
+                  <div className="flex aspect-square items-center justify-center rounded-2xl border border-dashed border-white/30 bg-white/5 text-white/80 transition duration-300 group-hover:scale-[1.03] group-hover:bg-white/10 group-active:scale-95">
                     <Icon name="plus" size={34} />
                   </div>
-                  <p className="mt-2 truncate text-[13px] font-medium">New playlist</p>
-                  <p className="truncate text-[11px] text-white/55">Create one</p>
+                  <p className="mt-2 truncate text-[13px] font-medium">
+                    New playlist
+                  </p>
+                  <p className="truncate text-[11px] text-white/55">
+                    Create one
+                  </p>
                 </button>
               </div>
             </>
@@ -637,12 +708,14 @@ const Playlist = ({
                 <button
                   onClick={openEdit}
                   disabled={active.special}
-                  aria-label={active.special ? undefined : "Change image and name"}
-                  className="relative h-44 w-44 overflow-hidden rounded-3xl border border-white/15 shadow-[0_30px_60px_rgba(0,0,0,0.5)] transition active:scale-[0.98] disabled:cursor-default sm:h-52 sm:w-52"
+                  aria-label={
+                    active.special ? undefined : "Change image and name"
+                  }
+                  className="relative h-44 w-44 overflow-hidden rounded-3xl border border-white/15 shadow-[0_20px_40px_rgba(0,0,0,0.45)] transition active:scale-[0.98] disabled:cursor-default sm:h-52 sm:w-52"
                 >
                   <PlaylistCover playlist={active} iconSize={48} />
                   {!active.special && (
-                    <span className="absolute bottom-2 right-2 flex h-9 w-9 items-center justify-center rounded-full border border-white/20 bg-black/55 backdrop-blur-md">
+                    <span className="absolute bottom-2 right-2 flex h-9 w-9 items-center justify-center rounded-full border border-white/20 bg-black/55">
                       <Icon name="camera" size={17} />
                     </span>
                   )}
@@ -659,7 +732,7 @@ const Playlist = ({
                   <button
                     onClick={playRandom}
                     disabled={!activeSongs.length}
-                    className="flex h-11 flex-1 items-center justify-center gap-1.5 rounded-full border border-white/20 bg-white/5 text-sm text-white shadow-lg backdrop-blur-md transition hover:bg-white/10 disabled:opacity-40"
+                    className="flex h-11 flex-1 items-center justify-center gap-1.5 rounded-full border border-white/20 bg-white/5 text-sm text-white shadow-lg transition hover:bg-white/10 disabled:opacity-40"
                   >
                     <Icon name="shuffle" size={16} />
                     Shuffle
@@ -682,7 +755,7 @@ const Playlist = ({
 
                 {activeSongs.length > 0 ? (
                   <div className="space-y-2">
-                    {activeSongs.map((song) => (
+                    {activeSongs.slice(0, limit).map((song) => (
                       <SongRow
                         key={song.id}
                         song={song}
@@ -693,9 +766,17 @@ const Playlist = ({
                         onClick={() =>
                           removeMode
                             ? toggleIn(setRemoveSel, song.id)
-                            : onToggleSong(song)
+                            : onToggleSong(
+                                song,
+                                active.id,
+                                active.name,
+                                activeSongs,
+                              )
                         }
-                        onDoubleClick={() => !removeMode && onOpenSong(song)}
+                        onDoubleClick={() =>
+                          !removeMode &&
+                          onOpenSong(song, active.id, active.name, activeSongs)
+                        }
                         trailing={
                           active.special ? (
                             <button
@@ -706,15 +787,22 @@ const Playlist = ({
                               aria-label="Unlike song"
                               className="ml-2 shrink-0 p-1 text-white drop-shadow-[0_0_8px_rgba(255,255,255,0.8)] transition active:scale-90"
                             >
-                              <Icon name="heart" size={18} className="fill-white" />
+                              <Icon
+                                name="heart"
+                                size={18}
+                                className="fill-white"
+                              />
                             </button>
                           ) : null
                         }
                       />
                     ))}
+                    {limit < activeSongs.length && (
+                      <div ref={sentinelRef} className="h-10" />
+                    )}
                   </div>
                 ) : (
-                  <div className="flex flex-col items-center gap-4 rounded-2xl border border-dashed border-white/20 bg-black/20 px-6 py-10 text-center backdrop-blur-md">
+                  <div className="flex flex-col items-center gap-4 rounded-2xl border border-dashed border-white/20 bg-black/20 px-6 py-10 text-center">
                     <p className="text-sm text-white/60">
                       {active.special
                         ? "Tap the heart on any song to add it here."
@@ -743,12 +831,12 @@ const Playlist = ({
       {/* ---------------- ADD SONGS MODAL ---------------- */}
       {addOpen && active && !active.special && (
         <div
-          className="absolute inset-0 z-30 flex items-end justify-center bg-black/60 backdrop-blur-sm sm:items-center sm:px-6"
+          className="absolute inset-0 z-30 flex items-end justify-center bg-black/60 sm:items-center sm:px-6"
           onClick={() => setAddOpen(false)}
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="flex max-h-[80dvh] w-full max-w-lg flex-col rounded-t-3xl border border-white/15 bg-black/70 shadow-2xl backdrop-blur-2xl sm:rounded-3xl"
+            className="flex max-h-[80dvh] w-full max-w-lg flex-col rounded-t-3xl border border-white/15 bg-black/85 shadow-2xl sm:rounded-3xl"
           >
             <div className="flex items-center justify-between px-5 pb-3 pt-5">
               <div>
@@ -788,7 +876,9 @@ const Playlist = ({
                 disabled={addSel.length === 0}
                 className="h-11 w-full rounded-full bg-white text-sm font-medium text-black shadow-xl transition hover:bg-white/90 disabled:opacity-40"
               >
-                {addSel.length ? `Add ${countLabel(addSel.length)}` : "Select songs"}
+                {addSel.length
+                  ? `Add ${countLabel(addSel.length)}`
+                  : "Select songs"}
               </button>
             </div>
           </div>
@@ -798,12 +888,12 @@ const Playlist = ({
       {/* ---------------- CREATE / EDIT MODAL ---------------- */}
       {editor && (
         <div
-          className="absolute inset-0 z-30 flex items-center justify-center bg-black/60 px-6 backdrop-blur-sm"
+          className="absolute inset-0 z-30 flex items-center justify-center bg-black/60 px-6"
           onClick={() => setEditor(null)}
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-sm rounded-3xl border border-white/15 bg-black/65 p-6 shadow-2xl backdrop-blur-2xl"
+            className="w-full max-w-sm rounded-3xl border border-white/15 bg-black/80 p-6 shadow-2xl"
           >
             <h3 className="text-center text-sm font-semibold">
               {editor.mode === "create" ? "New playlist" : "Edit playlist"}
@@ -822,15 +912,9 @@ const Playlist = ({
                   className="h-full w-full object-cover"
                 />
               ) : (
-                <div
-                  className={`flex h-full w-full items-center justify-center bg-gradient-to-br ${gradientFor(
-                    editor.id || "new"
-                  )}`}
-                >
-                  <Icon name="music" size={40} className="text-white/80" />
-                </div>
+                <GlassCover glow={glowFor(editor.id || "new")} iconSize={40} />
               )}
-              <span className="absolute bottom-2 right-2 flex h-8 w-8 items-center justify-center rounded-full border border-white/20 bg-black/55 backdrop-blur-md">
+              <span className="absolute bottom-2 right-2 flex h-8 w-8 items-center justify-center rounded-full border border-white/20 bg-black/55">
                 <Icon name="camera" size={16} />
               </span>
             </button>

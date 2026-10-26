@@ -1,20 +1,33 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import gsap from "gsap";
 import MusicPlayer from "./MusicPlayer";
 import Playlist from "./Playlist";
 import Folder from "./Folder";
+import { scanDeviceMusic } from "../services/musicLibrary";
+import { playNative, pauseNative, stopNative, getNativePlaybackState, addNativePlaybackListener, seekNative } from "../services/audioPlayback";
+import { useBackHandler } from "../services/backNavigation";
+import { useProgressiveList } from "../services/useProgressiveList";
+import SongArtwork from "../components/SongArtwork";
 
-const initialSongs = [
-  { id: 1, title: "flower petals", artist: "Blatant Vision Studio", duration: "3:26", album: "flower petals", date: 6, cover: "https://picsum.photos/seed/song1/400/400" },
-  { id: 2, title: "After Dark", artist: "Mr.Kitty", duration: "4:17", album: "After Dark", date: 5, cover: "https://picsum.photos/seed/song2/400/400" },
-  { id: 3, title: "Die For You", artist: "The Weeknd", duration: "4:20", album: "Starboy", date: 4, cover: "https://picsum.photos/seed/song3/400/400" },
-  { id: 4, title: "Sweater Weather", artist: "The Neighbourhood", duration: "4:00", album: "I Love You.", date: 3, cover: "https://picsum.photos/seed/song4/400/400" },
-  { id: 5, title: "Night Changes", artist: "One Direction", duration: "3:46", album: "FOUR", date: 2, cover: "https://picsum.photos/seed/song5/400/400" },
-  { id: 6, title: "505", artist: "Arctic Monkeys", duration: "4:13", album: "Favourite Worst Nightmare", date: 1, cover: "https://picsum.photos/seed/song6/400/400" },
-  { id: 7, title: "I Wanna Be Yours", artist: "Arctic Monkeys", duration: "3:04", album: "AM", date: 0, cover: "https://picsum.photos/seed/song7/400/400" },
-];
 
 const CD_SIZE = 128;
+const LIKED_KEY = "music-player:liked-ids";
+
+// Call / voice recordings are saved with names like "+2012345678-2024...". Keep them out of the song list.
+const isRecording = (song) =>
+  /^\+\d/.test(String(song.displayName || "").trim()) ||
+  /^\+\d/.test(String(song.title || "").trim());
+
+// Liked songs survive app restarts (songs are re-scanned from the device every launch).
+const loadLikedIds = () => {
+  try {
+    const raw = localStorage.getItem(LIKED_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return new Set(Array.isArray(parsed) ? parsed.map(String) : []);
+  } catch {
+    return new Set();
+  }
+};
 
 function Icon({ name, size = 20, className = "" }) {
   const common = {
@@ -103,39 +116,318 @@ function Icon({ name, size = 20, className = "" }) {
 }
 
 // Custom Image Background Style
+// ("scroll" instead of "fixed": identical look here, but fixed backgrounds repaint constantly on Android)
 const appBackgroundStyle = {
-  backgroundImage: "url('/Bg.png')",
+  backgroundImage: "url('/Bg.webp')",
   backgroundSize: "cover",
   backgroundPosition: "center",
-  backgroundAttachment: "fixed",
+  backgroundAttachment: "scroll",
   backgroundColor: "#000",
 };
 
 const sortOptions = [
-  { value: "date", label: "Date added" },
+  { value: "date", label: "Recently added" },
   { value: "title", label: "Title" },
   { value: "artist", label: "Artist" },
   { value: "album", label: "Album" },
   { value: "duration", label: "Duration" },
 ];
 
+const navItems = [
+  { label: "Search", icon: "search" },
+  { label: "Playlists", icon: "playlist" },
+  { label: "Folders", icon: "folder" },
+  { label: "Wrapped", icon: "chart" },
+];
+
+// The slide-down nav lives in its own component so opening/closing it
+// does not re-render the whole song list.
+function TopNav({ activeTab, onSelect, resetKey }) {
+  const [expanded, setExpanded] = useState(false);
+  const navRef = useRef(null);
+
+  useEffect(() => {
+    if (!navRef.current) return;
+    gsap.to(navRef.current, {
+      y: expanded ? 0 : "-100%",
+      duration: expanded ? 0.5 : 0.4,
+      ease: expanded ? "power4.out" : "power4.inOut",
+      force3D: true,
+      overwrite: "auto",
+    });
+  }, [expanded, resetKey]);
+
+  return (
+    <div className="pointer-events-none fixed left-0 right-0 top-0 z-[9999]">
+      <div
+        ref={navRef}
+        className="pointer-events-auto relative flex w-full -translate-y-full flex-col rounded-b-3xl border-b border-white/20 bg-white/90 px-6 py-2 shadow-xl will-change-transform"
+      >
+        <div className="flex w-full items-center justify-around">
+          {navItems.map((item) => {
+            const active = activeTab === item.label;
+            return (
+              <button
+                key={item.label}
+                onClick={() => {
+                  onSelect(item.label);
+                  setExpanded(false);
+                }}
+                aria-label={item.label}
+                title={item.label}
+                className={`flex h-10 w-10 items-center justify-center rounded-full transition-colors active:scale-95 ${
+                  active
+                    ? "bg-black text-white"
+                    : "bg-transparent text-black hover:bg-black/10"
+                }`}
+              >
+                <Icon name={item.icon} size={18} />
+              </button>
+            );
+          })}
+        </div>
+
+        <button
+          onClick={() => setExpanded((prev) => !prev)}
+          aria-label={expanded ? "Close menu" : "Open menu"}
+          aria-expanded={expanded}
+          className="absolute -bottom-3 left-1/2 h-3 w-16 -translate-x-1/2 cursor-pointer rounded-b-full bg-white/90 shadow-md transition-colors hover:bg-white"
+        />
+      </div>
+    </div>
+  );
+}
+
+// The player owns the native-playback polling. Keeping that state here means
+// the (big) Home list does not re-render several times a second while the player is open.
+function PlayerHost(props) {
+  const [nativePlayback, setNativePlayback] = useState({
+    positionMs: 0,
+    durationMs: 0,
+    isPlaying: false,
+    prepared: false,
+  });
+
+  useEffect(() => {
+    let alive = true;
+    const sync = async () => {
+      try {
+        const state = await getNativePlaybackState();
+        if (alive && state) setNativePlayback((previous) => ({ ...previous, ...state }));
+      } catch (error) {
+        console.warn("[AudioPlayback] State sync failed:", error);
+      }
+    };
+    sync();
+    const id = window.setInterval(sync, 250);
+    return () => {
+      alive = false;
+      window.clearInterval(id);
+    };
+  }, []);
+
+  return <MusicPlayer {...props} nativePlayback={nativePlayback} />;
+}
+
 const Home = () => {
-  const [songs, setSongs] = useState(initialSongs);
-  const [currentSong, setCurrentSong] = useState(initialSongs[0]);
+  const [songs, setSongs] = useState([]);
+  const [currentSong, setCurrentSong] = useState(null);
+  const [playbackContext, setPlaybackContext] = useState({ type: "home", playlistId: null, playlistName: "Home", songs: [] });
   const [isPlaying, setIsPlaying] = useState(false);
+  const [libraryLoading, setLibraryLoading] = useState(true);
+  const [libraryError, setLibraryError] = useState("");
+  const audioRef = useRef(null); // retained for compatibility with existing components
+  const currentSongUriRef = useRef(null);
+  currentSongUriRef.current = currentSong?.uri || null;
+
+  // Load only real audio files indexed by Android MediaStore. No sample tracks.
+  useEffect(() => {
+    let cancelled = false;
+    const loadLibrary = async () => {
+      setLibraryLoading(true);
+      setLibraryError("");
+      try {
+        const result = await scanDeviceMusic();
+        if (cancelled) return;
+        const storedLikes = loadLikedIds();
+        const deviceSongs = (Array.isArray(result) ? result : []).map((song) => {
+          const durationMs = Number(song.durationMs || 0);
+          const seconds = Math.floor(durationMs / 1000);
+          const id = String(song.id ?? song.uri ?? song.displayName);
+          return {
+            ...song,
+            id,
+            title: song.title || song.displayName || "Unknown title",
+            artist: song.artist || "Unknown artist",
+            album: song.album || "Unknown album",
+            duration: `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`,
+            cover: song.cover || "",
+            date: Number(song.dateAdded || 0),
+            uri: song.uri || "",
+            liked: storedLikes.has(id),
+          };
+        }).filter((song) => Boolean(song.uri) && !isRecording(song));
+        setSongs(deviceSongs);
+      } catch (error) {
+        if (!cancelled) {
+          console.error("Could not load device music:", error);
+          setLibraryError(error?.message || "Couldn't read music from this device.");
+          setSongs([]);
+        }
+      } finally {
+        if (!cancelled) setLibraryLoading(false);
+      }
+    };
+    loadLibrary();
+    return () => { cancelled = true; };
+  }, []);
+
+  // Save liked songs whenever they change (never overwrite with an empty library).
+  useEffect(() => {
+    if (libraryLoading || songs.length === 0) return;
+    try {
+      localStorage.setItem(
+        LIKED_KEY,
+        JSON.stringify(songs.filter((song) => song.liked).map((song) => song.id))
+      );
+    } catch {
+      // storage unavailable: likes still work for this session
+    }
+  }, [songs, libraryLoading]);
+
+  // Native Android playback: content:// MediaStore URIs must never be sent to HTMLAudio.
+  useEffect(() => {
+    let alive = true;
+    let endedListener;
+    let errorListener;
+
+    let handlingEnded = false;
+    addNativePlaybackListener("playbackEnded", async () => {
+      if (!alive || handlingEnded) return;
+      handlingEnded = true;
+      try {
+        const options = playbackOptionsRef.current;
+        const list = options.songs || [];
+        const current = options.currentSong;
+        if (!current || !list.length) {
+          if (alive) setIsPlaying(false);
+          return;
+        }
+
+        // Restart the finished track from 0:00.
+        // MediaPlayer may be in PlaybackCompleted state; recreate it to restart reliably.
+        const restartCurrent = async () => {
+          await stopNative().catch(() => {});
+          if (alive) {
+            await playNative(current.uri);
+            setIsPlaying(true);
+          }
+        };
+
+        // Repeat One: restart the same track. Otherwise choose the next track.
+        if (options.repeatMode === "one") {
+          await restartCurrent();
+          return;
+        }
+
+        const currentIndex = list.findIndex((song) => song.id === current.id);
+        if (currentIndex < 0) {
+          if (alive) setIsPlaying(false);
+          return;
+        }
+
+        let nextSong;
+        if (options.isShuffled && list.length > 1) {
+          const choices = list.filter((song) => song.id !== current.id);
+          nextSong = choices[Math.floor(Math.random() * choices.length)];
+        } else if (currentIndex < list.length - 1) {
+          nextSong = list[currentIndex + 1];
+        } else if (options.repeatMode === "all" || options.contextType === "playlist") {
+          // End of the list: loop back to the first song (always for playlists).
+          nextSong = list[0];
+        } else {
+          // Repeat Off at the end of the library: release the completed player.
+          await stopNative().catch(() => {});
+          if (alive) setIsPlaying(false);
+          return;
+        }
+
+        if (alive && nextSong) {
+          if (nextSong.id === current.id) {
+            // Only one song in the list (Repeat All / playlist loop): setCurrentSong would
+            // change nothing and playback would stay silent, so restart it manually.
+            await restartCurrent();
+          } else {
+            setCurrentSong(nextSong);
+            setIsPlaying(true);
+          }
+        }
+      } catch (error) {
+        console.error("[AudioPlayback] Auto-next failed:", error);
+        if (alive) setIsPlaying(false);
+      } finally {
+        // Give React/native MediaPlayer time to process the next track before
+        // accepting another completion event.
+        window.setTimeout(() => { handlingEnded = false; }, 350);
+      }
+    }).then((listener) => { endedListener = listener; }).catch(() => {});
+    addNativePlaybackListener("playbackError", (event) => {
+      if (!alive) return;
+      console.error("[AudioPlayback] Native playback error:", event?.message || event);
+      setIsPlaying(false);
+      setLibraryError(event?.message || "Android could not play this audio file.");
+    }).then((listener) => { errorListener = listener; }).catch(() => {});
+
+    return () => {
+      alive = false;
+      endedListener?.remove();
+      errorListener?.remove();
+    };
+  }, []);
+
+  // Drive the native MediaPlayer from the shared Home/player state.
+  useEffect(() => {
+    let cancelled = false;
+    const syncPlayback = async () => {
+      try {
+        if (!currentSong?.uri) {
+          await stopNative();
+          return;
+        }
+        if (isPlaying) {
+          await playNative(currentSong.uri);
+        } else {
+          await pauseNative();
+        }
+      } catch (error) {
+        console.error("[AudioPlayback] Command failed:", error);
+        if (!cancelled) {
+          setIsPlaying(false);
+          setLibraryError(error?.message || "Couldn't play this file on Android.");
+        }
+      }
+    };
+    syncPlayback();
+    return () => { cancelled = true; };
+  }, [currentSong?.uri, isPlaying]);
+
+  const seekPlayback = (positionMs) => {
+    seekNative(positionMs).catch((error) => console.error("[AudioPlayback] Seek failed:", error));
+  };
+
   const [isShuffled, setIsShuffled] = useState(false);
+  const [repeatMode, setRepeatMode] = useState("off"); // off | all | one
+  const playbackOptionsRef = useRef({ songs: [], currentSong: null, isShuffled: false, repeatMode: "off" });
   const [sortBy, setSortBy] = useState("date");
   const [sortOpen, setSortOpen] = useState(false);
   const [selectMode, setSelectMode] = useState(false);
   const [selected, setSelected] = useState([]);
-  const [menuExpanded, setMenuExpanded] = useState(false);
   const [activeTab, setActiveTab] = useState("Home");
   const [showNowPlaying, setShowNowPlaying] = useState(false);
   const [viewMode, setViewMode] = useState("list");
   const [query, setQuery] = useState("");
 
   const clickTimer = useRef(null);
-  const navContainerRef = useRef(null);
   const sortDropdownRef = useRef(null);
   const searchInputRef = useRef(null);
 
@@ -166,25 +458,6 @@ const Home = () => {
     }
     setQuery("");
   }, [activeTab]);
-
-  // GSAP animation for top slide-down navigation
-  useEffect(() => {
-    if (!navContainerRef.current) return;
-
-    if (menuExpanded) {
-      gsap.to(navContainerRef.current, {
-        y: 0,
-        duration: 0.6,
-        ease: "power4.out",
-      });
-    } else {
-      gsap.to(navContainerRef.current, {
-        y: "-100%",
-        duration: 0.5,
-        ease: "power4.inOut",
-      });
-    }
-  }, [menuExpanded, showNowPlaying]);
 
   // Smooth drag + throw physics for the CD (acts like a ball)
   useEffect(() => {
@@ -312,19 +585,37 @@ const Home = () => {
     };
   }, [showNowPlaying]);
 
-  const sortedSongs = [...songs].sort((a, b) => {
-    if (sortBy === "title") return a.title.localeCompare(b.title);
-    if (sortBy === "artist") return a.artist.localeCompare(b.artist);
-    if (sortBy === "album") return a.album.localeCompare(b.album);
-    if (sortBy === "duration") {
-      const seconds = (time) => {
-        const [min, sec] = time.split(":").map(Number);
-        return min * 60 + sec;
-      };
-      return seconds(a.duration) - seconds(b.duration);
-    }
-    return b.date - a.date;
-  });
+  const sortedSongs = useMemo(
+    () =>
+      [...songs].sort((a, b) => {
+        if (sortBy === "title") return a.title.localeCompare(b.title);
+        if (sortBy === "artist") return a.artist.localeCompare(b.artist);
+        if (sortBy === "album") return a.album.localeCompare(b.album);
+        if (sortBy === "duration") {
+          const seconds = (time) => {
+            const [min = 0, sec = 0] = String(time || "0:00").split(":").map(Number);
+            return min * 60 + sec;
+          };
+          return seconds(a.duration) - seconds(b.duration);
+        }
+        return b.date - a.date;
+      }),
+    [songs, sortBy]
+  );
+
+  // Ids of liked songs (the player's heart reads this; Playlist's "Liked Songs" reads song.liked)
+  const likedIds = useMemo(
+    () => new Set(songs.filter((song) => song.liked).map((song) => song.id)),
+    [songs]
+  );
+
+  playbackOptionsRef.current = {
+    songs: playbackContext.type === "playlist" ? playbackContext.songs : sortedSongs,
+    currentSong,
+    isShuffled,
+    repeatMode,
+    contextType: playbackContext.type,
+  };
 
   // ---- search (title, artist, album) ----
   const searching = activeTab === "Search";
@@ -337,6 +628,12 @@ const Home = () => {
           )
         )
       : sortedSongs;
+
+  // Mount the song list in chunks so the Home screen (and every re-render) stays light
+  const { limit, sentinelRef } = useProgressiveList(
+    visibleSongs.length,
+    `${sortBy}|${q}|${viewMode}`
+  );
 
   const closeSearch = () => {
     setQuery("");
@@ -361,7 +658,7 @@ const Home = () => {
     setSelectMode(false);
   };
 
-  // Like / unlike (shared by the song list and the Liked Songs folder)
+  // Like / unlike (shared by the song list, the player heart and the Liked Songs folder)
   const toggleLike = (id) => {
     setSongs((prev) =>
       prev.map((item) =>
@@ -382,12 +679,14 @@ const Home = () => {
     );
   };
 
+  // Home playback always uses the Home library; playlist playback stays inside
+  // the exact playlist (including Liked Songs) that started it.
   const playSong = (song) => {
     if (selectMode) {
       toggleSelected(song.id);
       return;
     }
-
+    setPlaybackContext({ type: "home", playlistId: null, playlistName: "Home", songs: sortedSongs });
     if (currentSong?.id === song.id) {
       setIsPlaying((prev) => !prev);
     } else {
@@ -396,16 +695,89 @@ const Home = () => {
     }
   };
 
-  // Always start this song (used by Play / Shuffle inside playlists)
-  const startSong = (song) => {
+  const startSong = (song, playlistId = null, playlistName = "Home", playlistSongs = sortedSongs, shuffle = false) => {
     if (!song) return;
+    const fromPlaylist = playlistId !== null && playlistId !== undefined;
+    setPlaybackContext({
+      type: fromPlaylist ? "playlist" : "home",
+      playlistId: fromPlaylist ? playlistId : null,
+      playlistName: fromPlaylist ? playlistName : "Home",
+      songs: fromPlaylist ? playlistSongs : sortedSongs,
+    });
+    setIsShuffled(Boolean(shuffle));
     setCurrentSong(song);
     setIsPlaying(true);
   };
 
-  const openSong = (song) => {
+  // Delay single-click playback slightly so a double-click can open the player
+  // without the two underlying click events toggling playback off.
+  const handleSongClick = (song) => {
+    if (selectMode) {
+      playSong(song);
+      return;
+    }
+
+    clearTimeout(clickTimer.current);
+
+    clickTimer.current = setTimeout(() => {
+      playSong(song);
+    }, 250);
+  };
+
+  const playPlaylistSong = (song, playlistId, playlistName, playlistSongs) => {
+    if (!song) return;
+    setPlaybackContext({
+      type: "playlist",
+      playlistId,
+      playlistName,
+      songs: playlistSongs || [],
+    });
+    if (currentSong?.id === song.id) {
+      setIsPlaying((prev) => !prev);
+    } else {
+      setCurrentSong(song);
+      setIsPlaying(true);
+    }
+  };
+
+  const handlePlaylistSongClick = (song, playlistId, playlistName, playlistSongs) => {
+    clearTimeout(clickTimer.current);
+    clickTimer.current = setTimeout(() => {
+      playPlaylistSong(song, playlistId, playlistName, playlistSongs);
+    }, 250);
+  };
+
+  const openSong = (
+    song,
+    playlistId = null,
+    playlistName = "Home",
+    playlistSongs = sortedSongs
+  ) => {
+    clearTimeout(clickTimer.current);
+
     if (selectMode) return;
-    setCurrentSong(song);
+
+    if (playlistId !== null && playlistId !== undefined) {
+      setPlaybackContext({
+        type: "playlist",
+        playlistId,
+        playlistName,
+        songs: playlistSongs,
+      });
+    } else {
+      setPlaybackContext({
+        type: "home",
+        playlistId: null,
+        playlistName: "Home",
+        songs: sortedSongs,
+      });
+    }
+
+    if (currentSong?.id !== song.id) {
+      setCurrentSong(song);
+      setIsPlaying(true);
+    }
+
     setShowNowPlaying(true);
   };
 
@@ -429,6 +801,7 @@ const Home = () => {
   };
 
   const startShuffle = () => {
+    setPlaybackContext({ type: "home", playlistId: null, playlistName: "Home", songs: sortedSongs });
     setIsShuffled(true);
     if (!songs.length) return;
 
@@ -442,11 +815,21 @@ const Home = () => {
 
   const playAll = () => {
     if (!songs.length) return;
-
+    setPlaybackContext({ type: "home", playlistId: null, playlistName: "Home", songs: sortedSongs });
     setIsShuffled(false);
     setCurrentSong(songs[0]);
     setIsPlaying(true);
   };
+
+  // Android Back for Home: select mode, sort menu, then any open page.
+  // (Playlists / Folders register their own handler on top of this one, so they
+  // slide away with their closing animation instead of vanishing.)
+  useBackHandler(() => {
+    if (selectMode) { setSelectMode(false); setSelected([]); return true; }
+    if (sortOpen) { setSortOpen(false); return true; }
+    if (activeTab !== "Home") { setActiveTab("Home"); return true; }
+    return false; // nothing left to close: app exits
+  });
 
   // The full player is rendered on top while Home stays mounted underneath,
   // so the Playlist page keeps its state when you come back from the player.
@@ -458,13 +841,24 @@ const Home = () => {
           NOW PLAYING SCREEN (opens on CD double click)
          --------------------------------------------------------- */}
       {playerOpen && (
-        <MusicPlayer
-          songs={sortedSongs}
+        <PlayerHost
+          songs={playbackContext.type === "playlist" ? playbackContext.songs : sortedSongs}
+          playlistName={playbackContext.type === "playlist" ? playbackContext.playlistName : "Home"}
+          showQueue={playbackContext.type === "playlist"}
           initialIndex={Math.max(
             0,
-            sortedSongs.findIndex((s) => s.id === currentSong.id)
+            (playbackContext.type === "playlist" ? playbackContext.songs : sortedSongs).findIndex((s) => s.id === currentSong.id)
           )}
-          autoPlay={true}
+          currentSongId={currentSong.id}
+          autoPlay={isPlaying}
+          isShuffled={isShuffled}
+          onShuffleChange={setIsShuffled}
+          repeatMode={repeatMode}
+          onRepeatModeChange={setRepeatMode}
+          audioRef={audioRef}
+          likedIds={likedIds}
+          onToggleLike={toggleLike}
+          onSeek={seekPlayback}
           onBack={() => setShowNowPlaying(false)}
           onSongChange={(song) => setCurrentSong(song)}
           onPlayingChange={(playing) => setIsPlaying(playing)}
@@ -475,54 +869,13 @@ const Home = () => {
           MAIN LIST SCREEN
          --------------------------------------------------------- */}
       <main
+        style={appBackgroundStyle}
         className={`relative h-dvh overflow-hidden text-white ${
           playerOpen ? "hidden" : ""
         }`}
-        style={appBackgroundStyle}
       >
-        {/* GSAP Expandable Top Navigation Fixed */}
-        <div className="fixed left-0 right-0 top-0 z-[9999] pointer-events-none">
-          <div
-            ref={navContainerRef}
-            className="relative flex w-full flex-col rounded-b-3xl bg-white/80 backdrop-blur-xl px-6 py-2 shadow-xl pointer-events-auto -translate-y-full border-b border-white/20"
-          >
-            <div className="flex w-full items-center justify-around">
-              {[
-                { label: "Search", icon: "search" },
-                { label: "Playlists", icon: "playlist" },
-                { label: "Folders", icon: "folder" },
-                { label: "Wrapped", icon: "chart" },
-              ].map((item) => {
-                const active = activeTab === item.label;
-                return (
-                  <button
-                    key={item.label}
-                    onClick={() => {
-                      setActiveTab(item.label);
-                      setMenuExpanded(false);
-                    }}
-                    aria-label={item.label}
-                    title={item.label}
-                    className={`flex h-10 w-10 items-center justify-center rounded-full transition-colors active:scale-95 ${
-                      active
-                        ? "bg-black text-white"
-                        : "bg-transparent text-black hover:bg-black/10"
-                    }`}
-                  >
-                    <Icon name={item.icon} size={18} />
-                  </button>
-                );
-              })}
-            </div>
-
-            <button
-              onClick={() => setMenuExpanded((prev) => !prev)}
-              aria-label={menuExpanded ? "Close menu" : "Open menu"}
-              aria-expanded={menuExpanded}
-              className="absolute -bottom-3 left-1/2 h-3 w-16 -translate-x-1/2 cursor-pointer rounded-b-full bg-white/90 backdrop-blur-md shadow-md transition-colors hover:bg-white"
-            />
-          </div>
-        </div>
+        {/* Expandable top navigation */}
+        <TopNav activeTab={activeTab} onSelect={setActiveTab} resetKey={showNowPlaying} />
 
         {/* Scroll area reaches the bottom of the screen; pb-44 on the scroller lets the last song scroll above the CD */}
         <div className="mx-auto h-full w-full px-4 pb-0 pt-10 sm:px-6 lg:px-10">
@@ -605,7 +958,7 @@ const Home = () => {
                   <h2 className="text-sm font-medium drop-shadow-sm">
                     {searching && q
                       ? `${visibleSongs.length} ${visibleSongs.length === 1 ? "Result" : "Results"}`
-                      : `${songs.length === initialSongs.length ? 405 : songs.length} Songs`}
+                      : `${songs.length} Songs`}
                   </h2>
 
                   <p className="mt-1 text-[9px] tracking-[0.12em] text-white/60">
@@ -617,7 +970,7 @@ const Home = () => {
                   {selectMode && selected.length > 0 && (
                     <button
                       onClick={deleteSelected}
-                      aria-label="Delete selected sample songs"
+                      aria-label="Remove selected songs from this view"
                       title="Delete selected"
                       className="flex h-10 w-10 items-center justify-center rounded-full border border-red-400/60 text-red-400 bg-red-950/40 backdrop-blur-md shadow-lg"
                     >
@@ -734,23 +1087,29 @@ const Home = () => {
                   )}
                 </div>
 
-                {viewMode === "list" ? (
+                {libraryLoading ? (
+                  <p className="rounded-2xl border border-white/10 bg-black/25 px-4 py-8 text-center text-sm text-white/65">Scanning music on this device…</p>
+                ) : libraryError && songs.length === 0 ? (
+                  <p className="rounded-2xl border border-red-300/20 bg-black/30 px-4 py-8 text-center text-sm text-white/75">{libraryError}</p>
+                ) : songs.length === 0 ? (
+                  <p className="rounded-2xl border border-white/10 bg-black/25 px-4 py-8 text-center text-sm text-white/65">No music files found. Allow audio access and try again.</p>
+                ) : viewMode === "list" ? (
                   <div className="space-y-2">
-                    {visibleSongs.map((song) => {
+                    {visibleSongs.slice(0, limit).map((song) => {
                       const isCurrent = currentSong?.id === song.id;
                       const isSelected = selected.includes(song.id);
 
                       return (
                         <div
                           key={song.id}
-                          onClick={() => playSong(song)}
+                          onClick={() => handleSongClick(song)}
                           onDoubleClick={() => openSong(song)}
-                          className={`group flex cursor-pointer items-center gap-3 rounded-2xl px-3 py-3 transition-all duration-200 border ${
+                          className={`group flex cursor-pointer items-center gap-3 rounded-2xl px-3 py-3 transition-colors duration-200 border ${
                             isSelected
                               ? "bg-white/20 border-white/30 backdrop-blur-md shadow-lg"
                               : isCurrent
                                 ? "bg-white/15 border-white/25 backdrop-blur-md shadow-lg"
-                                : "bg-black/20 border-transparent hover:bg-white/10 hover:border-white/10 backdrop-blur-sm"
+                                : "bg-black/25 border-transparent hover:bg-white/10 hover:border-white/10"
                           }`}
                         >
                           {selectMode ? (
@@ -765,10 +1124,10 @@ const Home = () => {
                             </div>
                           ) : (
                             <div className="relative flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-xl border border-white/20 bg-black/40 shadow-inner">
-                              <img
-                                src={song.cover}
+                              <SongArtwork
+                                song={song}
                                 alt=""
-                                className="absolute inset-0 w-full h-full object-cover opacity-60 mix-blend-luminosity"
+                                className="absolute inset-0 w-full h-full object-cover opacity-75"
                               />
                               <Icon
                                 name="music"
@@ -777,7 +1136,7 @@ const Home = () => {
                               />
 
                               {isCurrent && isPlaying && (
-                                <div className="absolute inset-0 z-20 flex items-center justify-center gap-1 bg-black/50 backdrop-blur-sm">
+                                <div className="absolute inset-0 z-20 flex items-center justify-center gap-1 bg-black/50">
                                   <span className="h-3 w-1 animate-pulse rounded-full bg-white" />
                                   <span className="h-5 w-1 animate-pulse rounded-full bg-white" />
                                   <span className="h-3 w-1 animate-pulse rounded-full bg-white" />
@@ -830,14 +1189,14 @@ const Home = () => {
                   </div>
                 ) : (
                   <div className="grid grid-cols-3 gap-4">
-                    {visibleSongs.map((song) => {
+                    {visibleSongs.slice(0, limit).map((song) => {
                       const isCurrent = currentSong?.id === song.id;
                       const isSelected = selected.includes(song.id);
 
                       return (
                         <div
                           key={song.id}
-                          onClick={() => playSong(song)}
+                          onClick={() => handleSongClick(song)}
                           onDoubleClick={() => openSong(song)}
                           className={`relative aspect-square overflow-hidden rounded-2xl cursor-pointer transition-all duration-300 hover:scale-[1.03] hover:shadow-2xl shadow-lg ${
                             isSelected
@@ -847,8 +1206,8 @@ const Home = () => {
                                 : "border border-white/10"
                           }`}
                         >
-                          <img
-                            src={song.cover}
+                          <SongArtwork
+                            song={song}
                             alt={song.title}
                             className="w-full h-full object-cover opacity-95"
                           />
@@ -889,6 +1248,10 @@ const Home = () => {
                   </div>
                 )}
 
+                {!libraryLoading && limit < visibleSongs.length && (
+                  <div ref={sentinelRef} className="h-10" />
+                )}
+
                 {searching && q && visibleSongs.length === 0 && (
                   <p className="py-12 text-center text-sm text-white/50">
                     No results for "{query.trim()}"
@@ -914,7 +1277,7 @@ const Home = () => {
             isPlaying={isPlaying}
             onClose={() => setActiveTab("Home")}
             onPlaySong={startSong}
-            onToggleSong={playSong}
+            onToggleSong={handlePlaylistSongClick}
             onOpenSong={openSong}
             onToggleLike={toggleLike}
           />
@@ -963,11 +1326,11 @@ const Home = () => {
                     animationPlayState: isPlaying ? "running" : "paused",
                   }}
                 >
-                  {currentSong?.cover ? (
-                    <img
-                      src={currentSong.cover}
+                  {currentSong ? (
+                    <SongArtwork
+                      song={currentSong}
+                      eager
                       alt=""
-                      draggable={false}
                       className="absolute inset-0 h-full w-full object-cover"
                     />
                   ) : (

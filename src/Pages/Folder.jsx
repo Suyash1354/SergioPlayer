@@ -1,40 +1,47 @@
 import React, {
-  useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
 import gsap from "gsap";
+import SongArtwork from "../components/SongArtwork";
+import { scanDeviceMusic } from "../services/musicLibrary";
+import { useBackHandler } from "../services/backNavigation";
+import { useProgressiveList } from "../services/useProgressiveList";
 
 // ---------------------------------------------------------
 // Constants + helpers
 // ---------------------------------------------------------
-const STORAGE_KEY = "music-player:folders";
+const countLabel = (n) => `${n} ${n === 1 ? "song" : "songs"}`;
 
-// Same background as Home / Playlist / MusicPlayer
+// Call / voice recordings are saved with names like "+2012345678-2024...". Keep them out of the song list.
+const isRecording = (song) =>
+  /^\+\d/.test(String(song.displayName || "").trim()) ||
+  /^\+\d/.test(String(song.title || "").trim());
+
+// "scroll" instead of "fixed": identical look here, but far cheaper while the sheet slides.
 const appBackgroundStyle = {
-  backgroundImage: "url('/Bg.png')",
+  backgroundImage: "url('/Bg.webp')",
   backgroundSize: "cover",
   backgroundPosition: "center",
-  backgroundAttachment: "fixed",
+  backgroundAttachment: "scroll",
   backgroundColor: "#000",
 };
 
-const loadFolders = () => {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) return parsed;
-    }
-  } catch {
-    // ignore (private mode, bad JSON, ...)
-  }
-  return [];
+// Only used by the manual "Rescan" button (Home already scans once on start-up).
+const normalizeSong = (song) => {
+  const totalSeconds = Math.floor(Number(song.durationMs || 0) / 1000);
+  return {
+    ...song,
+    id: String(song.id),
+    title: song.title || song.displayName || "Unknown title",
+    artist: song.artist || "Unknown artist",
+    album: song.album || "Unknown album",
+    duration: `${Math.floor(totalSeconds / 60)}:${String(totalSeconds % 60).padStart(2, "0")}`,
+    cover: song.cover || "",
+  };
 };
-
-const countLabel = (n) => `${n} ${n === 1 ? "song" : "songs"}`;
 
 // ---------------------------------------------------------
 // Icons
@@ -132,12 +139,12 @@ const SongRow = ({
   <div
     onClick={onClick}
     onDoubleClick={onDoubleClick}
-    className={`flex cursor-pointer items-center gap-3 rounded-2xl border px-3 py-3 backdrop-blur-md transition-all duration-200 ${
+    className={`flex cursor-pointer items-center gap-3 rounded-2xl border px-3 py-3 transition-colors duration-200 ${
       selected
         ? "border-white/30 bg-white/20"
         : isCurrent
           ? "border-white/25 bg-white/15"
-          : "border-transparent bg-black/25 hover:border-white/10 hover:bg-white/10"
+          : "border-transparent bg-black/30 hover:border-white/10 hover:bg-white/10"
     }`}
   >
     {selecting && (
@@ -153,14 +160,9 @@ const SongRow = ({
     )}
 
     <div className="relative h-11 w-11 shrink-0 overflow-hidden rounded-xl border border-white/15 bg-black/40">
-      <img
-        src={song.cover}
-        alt=""
-        draggable={false}
-        className="h-full w-full object-cover"
-      />
+      <SongArtwork song={song} alt="" className="h-full w-full object-cover" />
       {isCurrent && isPlaying && (
-        <div className="absolute inset-0 flex items-center justify-center gap-1 bg-black/50 backdrop-blur-sm">
+        <div className="absolute inset-0 flex items-center justify-center gap-1 bg-black/50">
           <span className="h-3 w-1 animate-pulse rounded-full bg-white" />
           <span className="h-5 w-1 animate-pulse rounded-full bg-white" />
           <span className="h-3 w-1 animate-pulse rounded-full bg-white" />
@@ -196,7 +198,11 @@ const Folder = ({
   onOpenSong = () => {}, // open full player (double click)
   onRenameSong = () => {}, // (id, newTitle)
 }) => {
-  const [folders, setFolders] = useState(loadFolders);
+  // Home already scanned the device, so we reuse its songs: opening this page is instant.
+  const [rescanned, setRescanned] = useState(null);
+  const deviceSongs = rescanned ?? songs;
+  const [scanning, setScanning] = useState(false);
+  const [scanError, setScanError] = useState("");
   const [activeId, setActiveId] = useState(null); // null = folder list
   const [menuOpen, setMenuOpen] = useState(false);
   const [removeMode, setRemoveMode] = useState(false);
@@ -207,46 +213,96 @@ const Folder = ({
   const [songMenu, setSongMenu] = useState(null); // song object
 
   const sheetRef = useRef(null);
+  const tweenRef = useRef(null);
+  const closingRef = useRef(false);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
-  // ---- slide up from the bottom ----
+  // ---- slide up from the bottom (closing plays this exact animation in reverse) ----
   useLayoutEffect(() => {
     const tween = gsap.fromTo(
       sheetRef.current,
       { yPercent: 100 },
-      { yPercent: 0, duration: 0.65, ease: "power4.out" }
+      {
+        yPercent: 0,
+        duration: 0.6,
+        ease: "power3.out",
+        force3D: true,
+        onReverseComplete: () => onCloseRef.current(),
+      }
     );
+    tweenRef.current = tween;
     return () => tween.kill();
   }, []);
 
   const close = () => {
-    gsap.to(sheetRef.current, {
-      yPercent: 100,
-      duration: 0.45,
-      ease: "power4.in",
-      onComplete: onClose,
-    });
+    if (closingRef.current) return;
+    closingRef.current = true;
+    tweenRef.current?.timeScale(1.1).reverse();
   };
 
-  // ---- persist folders ----
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(folders));
-    } catch {
-      // storage unavailable: folders still work for this session
-    }
-  }, [folders]);
+  // Manual re-scan of the Android music library
+  const rescan = () => {
+    setScanning(true);
+    setScanError("");
+    scanDeviceMusic()
+      .then((response) => {
+        // Accept either the current array response or the older { songs } response.
+        const rawSongs = Array.isArray(response)
+          ? response
+          : Array.isArray(response?.songs)
+            ? response.songs
+            : [];
+        setRescanned(rawSongs.map(normalizeSong).filter((song) => !isRecording(song)));
+      })
+      .catch((error) =>
+        setScanError(
+          error?.message ||
+            "Couldn't scan audio. Check the Android music permission and try again."
+        )
+      )
+      .finally(() => setScanning(false));
+  };
+
+  // Android folders are derived from the actual paths returned by MediaStore.
+  const folders = useMemo(() => {
+    const grouped = new Map();
+
+    deviceSongs.forEach((song) => {
+      const path = song.folderPath || "Other";
+      if (!grouped.has(path)) {
+        grouped.set(path, {
+          id: path,
+          name: song.folderName || path.split("/").filter(Boolean).pop() || "Other",
+          path,
+          songIds: [],
+        });
+      }
+      grouped.get(path).songIds.push(song.id);
+    });
+
+    return [...grouped.values()].sort((a, b) =>
+      a.name.localeCompare(b.name)
+    );
+  }, [deviceSongs]);
 
   // ---- derived data ----
-  const songById = useMemo(() => new Map(songs.map((s) => [s.id, s])), [songs]);
-  const active = folders.find((f) => f.id === activeId) || null;
+  const songById = useMemo(
+    () => new Map(deviceSongs.map((song) => [song.id, song])),
+    [deviceSongs]
+  );
+  const active = folders.find((folder) => folder.id === activeId) || null;
   const activeSongs = active
     ? active.songIds.map((id) => songById.get(id)).filter(Boolean)
     : [];
-  const availableToAdd = active
-    ? songs.filter((s) => !active.songIds.includes(s.id))
-    : [];
+  const availableToAdd = [];
+  const countFor = (folder) => folder.songIds.filter((id) => songById.has(id)).length;
 
-  const countFor = (f) => f.songIds.filter((id) => songById.has(id)).length;
+  // Mount long song lists in chunks so opening a folder stays instant
+  const { limit, sentinelRef } = useProgressiveList(
+    activeSongs.length,
+    activeId || "list"
+  );
 
   // ---- navigation ----
   const resetModes = () => {
@@ -362,6 +418,15 @@ const Folder = ({
     setRemoveSel([]);
   };
 
+  // Android Back: close the innermost thing first, then slide the sheet away.
+  // (The folder modals/menus are switched off with `false &&` above, so they are not
+  // part of the Back chain. Add them here again if you turn them back on.)
+  useBackHandler(() => {
+    if (active) { goBack(); return true; }
+    close();
+    return true;
+  });
+
   // ---- playback shortcuts ----
   const playFirst = () => {
     if (activeSongs.length) onPlaySong(activeSongs[0]);
@@ -384,11 +449,11 @@ const Folder = ({
   return (
     <div
       ref={sheetRef}
-      className="fixed inset-0 z-40 overflow-hidden rounded-t-[32px] text-white shadow-[0_-20px_60px_rgba(0,0,0,0.6)]"
       style={appBackgroundStyle}
+      className="fixed inset-0 z-40 overflow-hidden rounded-t-[32px] text-white shadow-[0_-10px_30px_rgba(0,0,0,0.5)] will-change-transform"
     >
-      {/* Glass layers (same look as the music player) */}
-      <div className="pointer-events-none absolute inset-0 bg-black/40 backdrop-blur-[14px]" />
+      {/* Dark glass layers (no live blur: much smoother while sliding) */}
+      <div className="pointer-events-none absolute inset-0 bg-black/50" />
       <div className="pointer-events-none absolute inset-0 bg-gradient-to-b from-black/30 via-black/10 to-black/60" />
       <div className="pointer-events-none absolute inset-0 rounded-t-[32px] shadow-[inset_0_1px_0_rgba(255,255,255,0.15)]" />
 
@@ -409,7 +474,7 @@ const Folder = ({
 
           {/* Right side: three-dot menu (inside a folder) */}
           <div className="relative flex h-10 min-w-10 items-center justify-end">
-            {active && !removeMode && (
+            {false && active && !removeMode && (
               <>
                 <button
                   onClick={() => setMenuOpen((v) => !v)}
@@ -427,7 +492,7 @@ const Folder = ({
                       className="fixed inset-0 z-20 cursor-default"
                       onClick={() => setMenuOpen(false)}
                     />
-                    <div className="absolute right-0 top-12 z-30 w-52 overflow-hidden rounded-2xl border border-white/20 bg-black/70 py-1 shadow-2xl backdrop-blur-xl">
+                    <div className="absolute right-0 top-12 z-30 w-52 overflow-hidden rounded-2xl border border-white/20 bg-black/80 py-1 shadow-2xl">
                       {[
                         {
                           label: "Add songs",
@@ -474,21 +539,21 @@ const Folder = ({
               </>
             )}
 
-            {active && removeMode && (
+            {false && active && removeMode && (
               <div className="flex items-center gap-2">
                 <button
                   onClick={() => {
                     setRemoveMode(false);
                     setRemoveSel([]);
                   }}
-                  className="h-10 rounded-full border border-white/20 bg-white/5 px-4 text-xs text-white/90 backdrop-blur-md transition hover:bg-white/10"
+                  className="h-10 rounded-full border border-white/20 bg-white/5 px-4 text-xs text-white/90 transition hover:bg-white/10"
                 >
                   Cancel
                 </button>
                 <button
                   onClick={confirmRemove}
                   disabled={removeSel.length === 0}
-                  className="flex h-10 items-center gap-1.5 rounded-full border border-red-400/60 bg-red-950/40 px-4 text-xs text-red-300 backdrop-blur-md transition disabled:opacity-40"
+                  className="flex h-10 items-center gap-1.5 rounded-full border border-red-400/60 bg-red-950/40 px-4 text-xs text-red-300 transition disabled:opacity-40"
                 >
                   <Icon name="trash" size={15} />
                   Remove{removeSel.length ? ` (${removeSel.length})` : ""}
@@ -514,11 +579,12 @@ const Folder = ({
                 </div>
 
                 <button
-                  onClick={openCreate}
-                  className="flex h-10 shrink-0 items-center gap-1.5 rounded-full border border-white/20 bg-white/10 px-4 text-xs text-white shadow-lg backdrop-blur-md transition hover:bg-white/15 active:scale-95"
+                  onClick={rescan}
+                  disabled={scanning}
+                  className="flex h-10 shrink-0 items-center gap-1.5 rounded-full border border-white/20 bg-white/10 px-4 text-xs text-white shadow-lg transition hover:bg-white/15 active:scale-95 disabled:opacity-50"
                 >
-                  <Icon name="plus" size={16} />
-                  New folder
+                  <Icon name="music" size={16} />
+                  {scanning ? "Scanning…" : "Rescan"}
                 </button>
               </div>
 
@@ -528,7 +594,7 @@ const Folder = ({
                     <button
                       key={f.id}
                       onClick={() => openFolder(f.id)}
-                      className="group flex w-full items-center gap-4 rounded-2xl border border-white/10 bg-black/25 px-4 py-3 text-left backdrop-blur-md transition hover:bg-white/10 active:scale-[0.99]"
+                      className="group flex w-full items-center gap-4 rounded-2xl border border-white/10 bg-black/30 px-4 py-3 text-left transition hover:bg-white/10 active:scale-[0.99]"
                     >
                       <FolderTile />
                       <div className="min-w-0 flex-1">
@@ -546,18 +612,23 @@ const Folder = ({
                   ))}
                 </div>
               ) : (
-                <div className="mt-8 flex flex-col items-center gap-4 rounded-2xl border border-dashed border-white/20 bg-black/20 px-6 py-12 text-center backdrop-blur-md">
+                <div className="mt-8 flex flex-col items-center gap-4 rounded-2xl border border-dashed border-white/20 bg-black/20 px-6 py-12 text-center">
                   <FolderTile size="h-16 w-16" iconSize={30} rounded="rounded-3xl" />
                   <p className="text-sm text-white/60">
-                    No folders yet. Create one to organize your songs.
+                    {scanning
+                      ? "Scanning your device for music folders…"
+                      : scanError
+                        ? scanError
+                        : "No music folders with audio were found on this device."}
                   </p>
-                  <button
-                    onClick={openCreate}
-                    className="flex h-10 items-center gap-1.5 rounded-full bg-white px-5 text-sm font-medium text-black shadow-xl transition hover:bg-white/90"
-                  >
-                    <Icon name="plus" size={16} />
-                    New folder
-                  </button>
+                  {scanError && (
+                    <button
+                      onClick={rescan}
+                      className="rounded-full bg-white px-5 py-2.5 text-sm font-medium text-black"
+                    >
+                      Try again
+                    </button>
+                  )}
                 </div>
               )}
             </>
@@ -575,7 +646,7 @@ const Folder = ({
                     iconSize={64}
                     rounded="rounded-3xl"
                   />
-                  <span className="absolute bottom-2 right-2 flex h-9 w-9 items-center justify-center rounded-full border border-white/20 bg-black/55 backdrop-blur-md">
+                  <span className="absolute bottom-2 right-2 flex h-9 w-9 items-center justify-center rounded-full border border-white/20 bg-black/55">
                     <Icon name="edit" size={16} />
                   </span>
                 </button>
@@ -591,7 +662,7 @@ const Folder = ({
                   <button
                     onClick={playRandom}
                     disabled={!activeSongs.length}
-                    className="flex h-11 flex-1 items-center justify-center gap-1.5 rounded-full border border-white/20 bg-white/5 text-sm text-white shadow-lg backdrop-blur-md transition hover:bg-white/10 disabled:opacity-40"
+                    className="flex h-11 flex-1 items-center justify-center gap-1.5 rounded-full border border-white/20 bg-white/5 text-sm text-white shadow-lg transition hover:bg-white/10 disabled:opacity-40"
                   >
                     <Icon name="shuffle" size={16} />
                     Shuffle
@@ -632,7 +703,7 @@ const Folder = ({
 
                 {activeSongs.length > 0 ? (
                   <div className="space-y-2">
-                    {activeSongs.map((song) => (
+                    {activeSongs.slice(0, limit).map((song) => (
                       <SongRow
                         key={song.id}
                         song={song}
@@ -662,9 +733,12 @@ const Folder = ({
                         }
                       />
                     ))}
+                    {limit < activeSongs.length && (
+                      <div ref={sentinelRef} className="h-10" />
+                    )}
                   </div>
                 ) : (
-                  <div className="flex flex-col items-center gap-4 rounded-2xl border border-dashed border-white/20 bg-black/20 px-6 py-10 text-center backdrop-blur-md">
+                  <div className="flex flex-col items-center gap-4 rounded-2xl border border-dashed border-white/20 bg-black/20 px-6 py-10 text-center">
                     <p className="text-sm text-white/60">This folder is empty.</p>
                     <button
                       onClick={() => {
@@ -685,14 +759,14 @@ const Folder = ({
       </div>
 
       {/* ---------------- ADD SONGS MODAL ---------------- */}
-      {addOpen && active && (
+      {false && addOpen && active && (
         <div
-          className="absolute inset-0 z-30 flex items-end justify-center bg-black/60 backdrop-blur-sm sm:items-center sm:px-6"
+          className="absolute inset-0 z-30 flex items-end justify-center bg-black/60 sm:items-center sm:px-6"
           onClick={() => setAddOpen(false)}
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="flex max-h-[80dvh] w-full max-w-lg flex-col rounded-t-3xl border border-white/15 bg-black/70 shadow-2xl backdrop-blur-2xl sm:rounded-3xl"
+            className="flex max-h-[80dvh] w-full max-w-lg flex-col rounded-t-3xl border border-white/15 bg-black/85 shadow-2xl sm:rounded-3xl"
           >
             <div className="flex items-center justify-between px-5 pb-3 pt-5">
               <div>
@@ -740,22 +814,23 @@ const Folder = ({
       )}
 
       {/* ---------------- SONG OPTIONS ---------------- */}
-      {songMenu && (
+      {false && songMenu && (
         <div
-          className="absolute inset-0 z-30 flex items-end justify-center bg-black/60 backdrop-blur-sm sm:items-center sm:px-6"
+          className="absolute inset-0 z-30 flex items-end justify-center bg-black/60 sm:items-center sm:px-6"
           onClick={() => setSongMenu(null)}
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-sm rounded-t-3xl border border-white/15 bg-black/70 p-2 pb-4 shadow-2xl backdrop-blur-2xl sm:rounded-3xl sm:pb-2"
+            className="w-full max-w-sm rounded-t-3xl border border-white/15 bg-black/85 p-2 pb-4 shadow-2xl sm:rounded-3xl sm:pb-2"
           >
             <div className="flex items-center gap-3 px-4 py-3">
-              <img
-                src={songMenu.cover}
-                alt=""
-                draggable={false}
-                className="h-11 w-11 rounded-xl border border-white/15 object-cover"
-              />
+              <div className="h-11 w-11 shrink-0 overflow-hidden rounded-xl border border-white/15">
+                <SongArtwork
+                  song={songMenu}
+                  alt=""
+                  className="h-full w-full object-cover"
+                />
+              </div>
               <div className="min-w-0">
                 <p className="truncate text-sm font-medium">{songMenu.title}</p>
                 <p className="truncate text-xs text-white/55">{songMenu.artist}</p>
@@ -786,14 +861,14 @@ const Folder = ({
       )}
 
       {/* ---------------- NAME MODAL (new folder / rename folder / rename song) ---------------- */}
-      {nameModal && (
+      {false && nameModal && (
         <div
-          className="absolute inset-0 z-40 flex items-center justify-center bg-black/60 px-6 backdrop-blur-sm"
+          className="absolute inset-0 z-40 flex items-center justify-center bg-black/60 px-6"
           onClick={() => setNameModal(null)}
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-sm rounded-3xl border border-white/15 bg-black/65 p-6 shadow-2xl backdrop-blur-2xl"
+            className="w-full max-w-sm rounded-3xl border border-white/15 bg-black/80 p-6 shadow-2xl"
           >
             <h3 className="text-center text-sm font-semibold">
               {modalTitle[nameModal.kind]}
